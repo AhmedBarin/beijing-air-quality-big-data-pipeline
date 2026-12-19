@@ -1,0 +1,177 @@
+x-airflow-common: &airflow-common
+  build:
+    context: ./docker/airflow
+    additional_contexts:
+      spark_conf_ctx: ./docker/spark
+  image: beijing-aq-airflow:2.10.5-spark3.5.3
+  environment: &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
+    AIRFLOW__CORE__FERNET_KEY: ""
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__API__AUTH_BACKENDS: airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session
+    AIRFLOW__WEBSERVER__SECRET_KEY: beijing-air-quality-local-dev-secret-key
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "true"
+    SPARK_CONF_DIR: /opt/spark-conf
+    SPARK_MASTER_URL: spark://spark-master:7077
+    SPARK_DRIVER_HOST: airflow-scheduler
+    PROJECT_ROOT: /opt/project
+    PYTHONPATH: /opt/project
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./logs:/opt/airflow/logs
+    - ./plugins:/opt/airflow/plugins
+    - ./src:/opt/project/src
+    - ./data:/opt/project/data
+    - ./spark-events:/opt/project/spark-events
+  depends_on:
+    postgres:
+      condition: service_healthy
+  networks:
+    - bigdata_net
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: aq-postgres
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow -d airflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - bigdata_net
+
+  spark-master:
+    build:
+      context: ./docker/spark
+    image: beijing-aq-spark:3.5.3
+    container_name: aq-spark-master
+    user: "50000:0"
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master", "--host", "spark-master", "--port", "7077", "--webui-port", "8080"]
+    environment:
+      PYTHONPATH: /opt/project
+      HOME: /home/spark
+    ports:
+      - "8080:8080" # Spark Master Web UI
+      - "7077:7077" # Spark RPC
+    volumes:
+      - ./src:/opt/project/src
+      - ./data:/opt/project/data
+      - ./spark-events:/opt/project/spark-events
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - bigdata_net
+
+  spark-worker:
+    build:
+      context: ./docker/spark
+    image: beijing-aq-spark:3.5.3
+    container_name: aq-spark-worker
+    user: "50000:0"
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077", "--cores", "4", "--memory", "4G", "--webui-port", "8081", "--work-dir", "/tmp/spark-work"]
+    environment:
+      PYTHONPATH: /opt/project
+      HOME: /home/spark
+      SPARK_LOCAL_DIRS: /tmp/spark-local
+    ports:
+      - "8081:8081" # Spark Worker Web UI
+    depends_on:
+      spark-master:
+        condition: service_healthy
+    volumes:
+      - ./src:/opt/project/src
+      - ./data:/opt/project/data
+      - ./spark-events:/opt/project/spark-events
+    networks:
+      - bigdata_net
+
+  spark-history:
+    build:
+      context: ./docker/spark
+    image: beijing-aq-spark:3.5.3
+    container_name: aq-spark-history
+    user: "50000:0"
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.history.HistoryServer"]
+    environment:
+      SPARK_HISTORY_OPTS: "-Dspark.history.fs.logDirectory=file:///opt/project/spark-events -Dspark.history.ui.port=18080"
+      HOME: /home/spark
+    ports:
+      - "18080:18080" # Spark History Server UI (completed jobs)
+    depends_on:
+      - spark-master
+    volumes:
+      - ./spark-events:/opt/project/spark-events
+    networks:
+      - bigdata_net
+
+  airflow-init:
+    <<: *airflow-common
+    container_name: aq-airflow-init
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        set -e
+        mkdir -p /opt/project/data/processed /opt/project/data/analytics \
+                 /opt/project/data/models /opt/project/data/stream_input \
+                 /opt/project/data/stream_output /opt/project/data/checkpoints \
+                 /opt/project/data/reports /opt/project/spark-events
+        airflow db migrate
+        airflow users create \
+          --username admin \
+          --firstname Admin \
+          --lastname User \
+          --role Admin \
+          --email admin@example.com \
+          --password admin || true
+    restart: "no"
+
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: aq-airflow-webserver
+    command: webserver
+    ports:
+      - "8088:8080" # Airflow Web UI (mapped to 8088 to avoid Spark Master on 8080)
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: aq-airflow-scheduler
+    command: scheduler
+    ports:
+      - "4040:4040" # Live Spark Application UI while a DAG Spark task is running
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+      spark-worker:
+        condition: service_started
+
+volumes:
+  postgres_data:
+
+networks:
+  bigdata_net:
+    driver: bridge

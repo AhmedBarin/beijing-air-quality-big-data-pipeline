@@ -1,0 +1,28 @@
+# Raw & generated data (use scripts/download_data.py to fetch raw CSVs)
+data/raw/
+data/processed/
+data/stream_input/
+data/stream_output/
+data/checkpoints/
+data/models/
+data/analytics/
+data/reports/
+
+# Runtime logs & Spark event history
+spark-events/
+logs/
+plugins/
+
+# Course handout
+Big Data Final Project.pdf
+
+# Python / IDE / OS
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.env
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
